@@ -23,6 +23,9 @@ window.__ModuleLoader__.load({
     const QUICK_REFRESH_MS = 3 * 60 * 1000;
     const FULL_REFRESH_MS = 30 * 60 * 1000;
 
+    // 最近一次成功的完整读数，只保留在内存中：组件卸载后重新挂载时，用作初始显示。
+    const preload = { data: null };
+
     // 接口名 → 中文, 用于把宿主端返回的 errors 展示成人能读懂的话
     const ENDPOINT_NAMES = { credits: "余额", usage: "用量", subscriptions: "订阅", whoami: "账户" };
 
@@ -781,10 +784,12 @@ window.__ModuleLoader__.load({
 
     function UsageBadge() {
       const [readoutOpen, setReadoutOpen] = useState(false);
-      const [data, setData] = useState(null);
+      const [data, setData] = useState(preload.data);
       const [loading, setLoading] = useState(false);
       const [error, setError] = useState(null);
       const timerRef = useRef(null);
+      // refresh 由 useCallback 记忆化，闭包中的 data 不会更新，所以用 ref 记录当前是否为旧读数。
+      const staleRef = useRef(preload.data !== null);
       // 凭据条目：与 data / error 完全解耦 —— 这样面板报「没配 key」时依然能切换
       const [creds, setCreds] = useState({ entries: [], apiKeyEnv: null, saving: false, error: null });
       // 凭据设置默认收起(见头部齿轮按钮)
@@ -817,16 +822,23 @@ window.__ModuleLoader__.load({
 
         if (!silent) setLoading(true);
         try {
-          const quick = await pull(quickUrl);
-          if (quick) {
-            setData(quick);
-            // 余额拿到了就清掉上次的陈旧错误; 拿不到则让面板显示具体失败原因
-            if (quick.balance) setError(null);
+          // 屏幕上已有旧读数、本次又要获取完整数据时，跳过 quick 请求：
+          // 两次请求按顺序执行，发送 quick 只会增加一次往返。
+          if (!(staleRef.current && wantFull)) {
+            const quick = await pull(quickUrl);
+            if (quick) {
+              setData(quick);
+              staleRef.current = false;
+              // 余额获取成功就清除上次的陈旧错误; 获取失败则让面板显示具体原因
+              if (quick.balance) setError(null);
+            }
           }
           if (wantFull) {
             const full = await pull(FETCH_URL);
             if (full) {
               setData(full);
+              staleRef.current = false;
+              if (full.ok !== false && full.balance) preload.data = full;
               setError(full.ok === false && full.error ? full.error : null);
             }
           }
@@ -873,6 +885,7 @@ window.__ModuleLoader__.load({
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const body = await res.json();
           setCreds((prev) => ({ ...prev, apiKeyEnv: body.apiKeyEnv ?? null, saving: false }));
+          preload.data = null; // 更换账号后，不得将上一个账号的读数用作初始显示
           await refresh(); // 换完立刻按新条目重新查一次
         } catch (reason) {
           setCreds((prev) => ({ ...prev, saving: false, error: String(reason) }));
